@@ -1,10 +1,12 @@
 mod app;
 mod args;
 mod config;
+mod diagram;
 mod document;
 mod file;
 mod render;
 mod search;
+mod svg_loader;
 mod theme;
 
 use app::MdReaderApp;
@@ -47,6 +49,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // Registered last so it wins over egui_extras' SVG loader.
+            cc.egui_ctx
+                .add_image_loader(std::sync::Arc::new(svg_loader::SvgLoader::default()));
             theme::install_fonts(&cc.egui_ctx);
             Ok(Box::new(initial_app))
         }),

@@ -5,6 +5,7 @@
 //! laid-out galley. Containers (lists, quotes, callouts, tables) render
 //! their children recursively inside their own `Ui` scope.
 
+use crate::diagram::{self, Status};
 use crate::document::{plain_text, Block, Callout, Document, Inline, InlineStyle, Item, Span};
 use crate::search::SearchState;
 use crate::theme::{body_font, bold_family, Palette, BODY_SIZE};
@@ -810,6 +811,14 @@ fn render_code(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
+            // Diagram blocks show the rendered diagram unless the reader
+            // asked for the source, or the current search match is inside.
+            let diagram_kind = diagram::kind(lang);
+            let src_id = egui::Id::new(("diagram_src", text));
+            let want_source: bool = ui.data(|d| d.get_temp(src_id).unwrap_or(false));
+            let show_diagram =
+                diagram_kind.is_some() && !want_source && !current_match_in(src_start, text, cx);
+
             // Header: language tag + copy button
             ui.horizontal(|ui| {
                 ui.label(
@@ -833,6 +842,22 @@ fn render_code(
                         ui.ctx().copy_text(text.to_string());
                         ui.data_mut(|d| d.insert_temp(mem_id, now));
                     }
+                    if diagram_kind.is_some() {
+                        let label = if show_diagram { "Source" } else { "Diagram" };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(body_font(12.0, false))
+                                .color(p.muted),
+                        )
+                        .frame(false);
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            ui.data_mut(|d| d.insert_temp(src_id, show_diagram));
+                        }
+                    }
                     if recently {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(250));
@@ -840,6 +865,35 @@ fn render_code(
                 });
             });
             ui.add_space(4.0);
+
+            if let (true, Some(kind)) = (show_diagram, diagram_kind) {
+                match diagram::get(ui.ctx(), kind, text, cx.p.is_dark) {
+                    Status::Ready { uri, svg } => {
+                        let img = egui::Image::from_bytes(uri, svg)
+                            .fit_to_original_size(1.0)
+                            .max_width(ui.available_width());
+                        ui.vertical_centered(|ui| ui.add(img));
+                        return;
+                    }
+                    Status::Pending => {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(24.0);
+                            ui.spinner();
+                            ui.add_space(24.0);
+                        });
+                        return;
+                    }
+                    Status::Failed(err) => {
+                        // Fall back to the source, with the reason on top.
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {} diagram: {}", kind.name(), err))
+                                .font(body_font(12.0, false))
+                                .color(p.muted),
+                        );
+                        ui.add_space(4.0);
+                    }
+                }
+            }
 
             let (job, has_current) = highlight_code(text, lang, src_start, &font, cx);
             egui::ScrollArea::horizontal()
@@ -852,6 +906,17 @@ fn render_code(
                     }
                 });
         });
+}
+
+/// Whether the current search match falls inside this code block.
+fn current_match_in(src_start: Option<usize>, text: &str, cx: &Ctx) -> bool {
+    let (Some(start), Some(i)) = (src_start, cx.p.search.current_match) else {
+        return false;
+    };
+    cx.p.search
+        .matches
+        .get(i)
+        .is_some_and(|m| m.end > start && m.start < start + text.len())
 }
 
 fn highlight_code(
