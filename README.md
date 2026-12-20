@@ -146,7 +146,7 @@ mdreader
 
 ## Configuration
 
-Settings are stored in `~/.config/mdreader/config.json` on Linux and macOS (theme, outline visibility and recent files are saved automatically).
+Settings are stored in `~/.config/mdreader/config.json` on Linux and macOS, and `%APPDATA%\mdreader\config.json` on Windows (theme, outline visibility and recent files are saved automatically).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
