@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Mermaid,
+    /// Graphviz DOT, laid out with the named engine (`dot`, `neato`, …).
+    Graphviz(&'static str),
     /// Raw SVG markup, shown as-is.
     Svg,
 }
@@ -22,6 +24,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Mermaid => "mermaid",
+            Kind::Graphviz(engine) => engine,
             Kind::Svg => "svg",
         }
     }
@@ -31,6 +34,13 @@ impl Kind {
 pub fn kind(lang: &str) -> Option<Kind> {
     match lang.trim().to_ascii_lowercase().as_str() {
         "mermaid" | "mmd" => Some(Kind::Mermaid),
+        "dot" | "graphviz" | "gv" => Some(Kind::Graphviz("dot")),
+        // Fences named after another layout engine use that engine.
+        "neato" => Some(Kind::Graphviz("neato")),
+        "fdp" => Some(Kind::Graphviz("fdp")),
+        "sfdp" => Some(Kind::Graphviz("sfdp")),
+        "circo" => Some(Kind::Graphviz("circo")),
+        "twopi" => Some(Kind::Graphviz("twopi")),
         "svg" => Some(Kind::Svg),
         _ => None,
     }
@@ -50,6 +60,7 @@ pub fn to_svg(kind: Kind, src: &str, dark: bool) -> Result<String, String> {
             };
             render_with_options(src, opts).map_err(|e| first_line(&e.to_string()))
         }
+        Kind::Graphviz(engine) => graphviz(src, engine, dark),
         Kind::Svg => {
             if src.contains("<svg") {
                 Ok(src.to_string())
@@ -58,6 +69,39 @@ pub fn to_svg(kind: Kind, src: &str, dark: bool) -> Result<String, String> {
             }
         }
     }
+}
+
+/// Render DOT with theme defaults, as `dot -G… -N… -E…` would apply them:
+/// attributes written in the source still win.
+fn graphviz(src: &str, engine: &str, dark: bool) -> Result<String, String> {
+    use graphviz_pure::GlobalAttrs;
+    use graphviz_pure_core::AttrMap;
+    let attrs = |pairs: &[(&str, &str)]| {
+        AttrMap::from_plain(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+    };
+    // Graphviz has built-in metrics for Helvetica; the SVG loader maps the
+    // fallback `sans-serif` to an installed font.
+    let font = "Helvetica,Arial,sans-serif";
+    let ink = if dark { "#c9d1d9" } else { "#24292f" };
+    let globals = GlobalAttrs {
+        // `pencolor` draws cluster outlines.
+        graph: attrs(&[
+            ("bgcolor", "transparent"),
+            ("pencolor", ink),
+            ("fontname", font),
+            ("fontcolor", ink),
+        ]),
+        node: attrs(&[("fontname", font), ("color", ink), ("fontcolor", ink)]),
+        edge: attrs(&[("fontname", font), ("color", ink), ("fontcolor", ink)]),
+    };
+    let rendered = graphviz_pure::render_dot_all(src, engine, "svg", &globals)
+        .map_err(|e| first_line(&e.to_string()))?;
+    // A block with several graphs shows the first, like an image would.
+    rendered
+        .into_output()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no graph found".into())
 }
 
 fn first_line(s: &str) -> String {
@@ -153,6 +197,44 @@ mod tests {
     fn rendered_mermaid_parses_as_svg() {
         let svg = to_svg(Kind::Mermaid, "sequenceDiagram\n  Alice->>Bob: Hi", true).unwrap();
         resvg::usvg::Tree::from_str(&svg, &crate::svg_loader::options()).expect("valid SVG");
+    }
+
+    #[test]
+    fn recognises_graphviz_languages() {
+        assert_eq!(kind("dot"), Some(Kind::Graphviz("dot")));
+        assert_eq!(kind("graphviz"), Some(Kind::Graphviz("dot")));
+        assert_eq!(kind("neato"), Some(Kind::Graphviz("neato")));
+    }
+
+    #[test]
+    fn graphviz_renders_svg_with_labels() {
+        let svg = to_svg(Kind::Graphviz("dot"), "digraph { parse -> render }", false).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("parse") && svg.contains("render"));
+        resvg::usvg::Tree::from_str(&svg, &crate::svg_loader::options()).expect("valid SVG");
+    }
+
+    #[test]
+    fn graphviz_dark_theme_recolours_but_source_wins() {
+        let src = "digraph { subgraph cluster_x { a } a -> b }";
+        let svg = to_svg(Kind::Graphviz("dot"), src, true).unwrap();
+        assert!(svg.contains("#c9d1d9"));
+        assert!(!svg.contains("stroke=\"black\""), "cluster outline stays black");
+        let svg = to_svg(Kind::Graphviz("dot"), "digraph { a [color=red]; a -> b }", true).unwrap();
+        assert!(svg.contains("red"));
+    }
+
+    #[test]
+    fn graphviz_other_engines_work() {
+        for engine in ["neato", "circo", "fdp", "twopi"] {
+            let svg = to_svg(Kind::Graphviz(engine), "graph { a -- b -- c -- a }", false);
+            assert!(svg.is_ok_and(|s| s.contains("<svg")), "{engine}");
+        }
+    }
+
+    #[test]
+    fn graphviz_syntax_error_is_reported() {
+        assert!(to_svg(Kind::Graphviz("dot"), "digraph { a -> }", false).is_err());
     }
 
     #[test]

@@ -25,7 +25,7 @@
 - **Full Markdown Support** — Headers, lists, code blocks, links, tables, blockquotes
 - **MDX Support** — Opens `.mdx` files, stripping import/export statements for clean rendering
 - **Syntax Highlighting** — Code blocks with language detection
-- **Diagrams** — ` ```mermaid ` and ` ```svg ` blocks render as diagrams (pure Rust, offline), following the light/dark theme; a **Source** button shows the code
+- **Diagrams** — ` ```mermaid `, ` ```dot ` (Graphviz; also ` ```neato `, ` ```circo `, …) and ` ```svg ` blocks render as diagrams (pure Rust, offline), following the light/dark theme; a **Source** button shows the code
 - **Clickable Links** — External URLs open in browser, internal links navigate
 - **Search** — `Ctrl+F` to search within document with match highlighting
 - **Themes** — Dark/light mode toggle
@@ -118,6 +118,7 @@ Settings are stored in `~/.config/mdreader/config.json` (theme, outline visibili
 - **pulldown-cmark** — Markdown parsing
 - **syntect** — Syntax highlighting
 - **mermaid-rs-renderer** — Mermaid diagrams to SVG
+- **graphviz-pure** — Graphviz (DOT) diagrams to SVG
 - **resvg** — SVG rasterizing
 - **egui_extras** — Image loading
 - **notify** — File watching

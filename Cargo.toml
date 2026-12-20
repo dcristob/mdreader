@@ -19,6 +19,8 @@ open = "5"
 # Same version as egui_extras uses, for our font-aware SVG loader.
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 mermaid-rs-renderer = { version = "0.3", default-features = false }
+graphviz-pure = "1.2"
+graphviz-pure-core = "1.2"
 
 [lib]
 name = "mdreader"
