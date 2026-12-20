@@ -17,6 +17,14 @@
 
 ---
 
+<p align="center">
+  <img src="docs/screenshots/sample-light.png" alt="mdreader showing a sample document in light mode, with the outline sidebar" width="49%">
+  <img src="docs/screenshots/diagrams-dark.png" alt="mdreader rendering Mermaid diagrams in dark mode" width="49%">
+</p>
+
+Try it on the bundled samples: `mdreader docs/sample.md` (general markdown) and
+`mdreader docs/diagrams.md` (every supported diagram type).
+
 ## Features
 
 - **Fast Rendering** — Immediate mode GUI with egui for smooth performance
