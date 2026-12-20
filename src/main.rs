@@ -1,6 +1,7 @@
 mod app;
 mod args;
 mod config;
+mod document;
 mod file;
 mod render;
 mod search;
@@ -44,6 +45,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Markdown Viewer",
         options,
-        Box::new(|_cc| Ok(Box::new(initial_app))),
+        Box::new(|cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(initial_app))
+        }),
     )
 }

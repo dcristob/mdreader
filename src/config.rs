@@ -9,6 +9,16 @@ pub struct Config {
     pub theme: String,
     #[serde(default)]
     pub recent_files: Vec<String>,
+    #[serde(default)]
+    pub show_outline: bool,
+    /// Render single line breaks inside a paragraph as line breaks (as
+    /// GitHub comments / Obsidian do) instead of spaces (strict CommonMark).
+    #[serde(default = "default_true")]
+    pub preserve_line_breaks: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -16,6 +26,8 @@ impl Default for Config {
         Self {
             theme: "dark".to_string(),
             recent_files: Vec::new(),
+            show_outline: false,
+            preserve_line_breaks: true,
         }
     }
 }
@@ -85,4 +97,18 @@ pub fn add_recent_file(path: &std::path::Path) {
     config.recent_files.truncate(MAX_RECENT_FILES);
 
     save_config(&config);
+}
+
+pub fn load_show_outline() -> bool {
+    load_config().show_outline
+}
+
+pub fn save_show_outline(show: bool) {
+    let mut config = load_config();
+    config.show_outline = show;
+    save_config(&config);
+}
+
+pub fn load_preserve_line_breaks() -> bool {
+    load_config().preserve_line_breaks
 }

@@ -30,7 +30,9 @@
 - **Themes** — Dark/light mode toggle
 - **Auto-Reload** — Watches files and reloads on external changes
 - **Navigation History** — Back/forward buttons for internal links
-- **Status Bar** — Shows filename, line count, character count
+- **Status Bar** — Shows file path (or hovered link target), word count and reading time
+- **Outline** — Sidebar with the document's headings; click to jump, current section highlighted
+- **Rich Rendering** — Centered reading column, GitHub-style callouts (`> [!NOTE]`), task lists, footnotes, images (local and remote) and common inline HTML
 
 ## Installation
 
@@ -88,12 +90,25 @@ mdreader page.mdx
 mdreader
 ```
 
+## Configuration
+
+Settings are stored in `~/.config/mdreader/config.json` (theme, outline visibility and recent files are saved automatically).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `preserve_line_breaks` | `true` | Show single line breaks inside a paragraph as line breaks, as written. Set to `false` for strict CommonMark, where they become spaces. |
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 |----------|--------|
-| `Ctrl+F` | Toggle search bar |
 | `Ctrl+O` | Open file |
+| `Ctrl+F` | Find in document |
+| `Enter` / `Shift+Enter` (or `F3` / `Shift+F3`) | Next / previous match |
+| `Esc` | Close search |
+| `Ctrl+B` | Toggle outline sidebar |
+| `Alt+←` / `Alt+→` | Back / forward |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 
 ## Tech Stack
 
@@ -101,7 +116,7 @@ mdreader
 - **egui + eframe** — Immediate mode GUI
 - **pulldown-cmark** — Markdown parsing
 - **syntect** — Syntax highlighting
-- **egui_commonmark** — Markdown rendering
+- **egui_extras** — Image loading
 - **notify** — File watching
 - **rfd** — File dialogs
 

@@ -1,13 +1,25 @@
+//! Renders a parsed [`Document`] into egui.
+//!
+//! Every paragraph becomes a single wrapped `LayoutJob` (so links never
+//! break the text flow); link hits are resolved per character from the
+//! laid-out galley. Containers (lists, quotes, callouts, tables) render
+//! their children recursively inside their own `Ui` scope.
+
+use crate::document::{plain_text, Block, Callout, Document, Inline, InlineStyle, Item, Span};
 use crate::search::SearchState;
+use crate::theme::{body_font, bold_family, Palette, BODY_SIZE};
 use eframe::egui;
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontFamily, FontId, Stroke};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use egui::text::{CCursor, LayoutJob, TextFormat};
+use egui::{
+    Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, Sense, Stroke, Ui, Vec2,
+};
+use pulldown_cmark::Alignment;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use syntect::highlighting::{ThemeSet, Style as SyntectStyle};
-use syntect::parsing::SyntaxSet;
 use syntect::easy::HighlightLines;
+use syntect::highlighting::{Style as SyntectStyle, ThemeSet};
+use syntect::parsing::SyntaxSet;
 
 fn syntax_set() -> &'static SyntaxSet {
     static SS: OnceLock<SyntaxSet> = OnceLock::new();
@@ -19,717 +31,1058 @@ fn theme_set() -> &'static ThemeSet {
     TS.get_or_init(ThemeSet::load_defaults)
 }
 
-/// Returns true if the markdown contains at least one GFM table.
-/// Used to route table-containing docs to our custom renderer because
-/// egui_commonmark's Grid-based table layout doesn't wrap cell text.
-pub fn contains_table(content: &str) -> bool {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    Parser::new_ext(content, options)
-        .any(|event| matches!(event, Event::Start(Tag::Table(_))))
-}
-
 /// Link click action returned from rendering, to be handled by the caller.
 pub enum LinkAction {
     /// Open an external URL in the system browser
     OpenUrl(String),
     /// Navigate to a relative markdown file
-    NavigateFile(std::path::PathBuf),
+    NavigateFile(PathBuf),
 }
 
-/// Renders markdown with search match highlighting.
-/// Uses pulldown-cmark for parsing and egui LayoutJob for styled text
-/// with inline background-color highlights on search matches.
-/// When `scroll_to_match` is true, the label containing the current match
-/// will call `scroll_to_me` for pixel-accurate scrolling.
-pub fn render_highlighted_markdown(
-    ui: &mut egui::Ui,
-    content: &str,
-    search: &SearchState,
-    scroll_to_match: bool,
-    base_dir: Option<&std::path::Path>,
-) -> Option<LinkAction> {
-    let is_dark = ui.visuals().dark_mode;
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(content, options).into_offset_iter();
-
-    let mut job = LayoutJob::default();
-    let mut fmt = FormatState::default();
-    let mut in_code_block = false;
-    let mut code_block_text = String::new();
-    let mut code_block_source_start: usize = 0;
-    let mut code_block_lang = String::new();
-    let mut list_stack: Vec<Option<u64>> = Vec::new();
-    let mut need_list_marker = false;
-    let mut job_has_current_match = false;
-    let mut current_link_url: Option<String> = None;
-    let mut link_action: Option<LinkAction> = None;
-    let mut table_state: Option<TableState> = None;
-    let mut table_counter: usize = 0;
-
-    for (event, range) in parser {
-        // Route every event inside a table to the table accumulator so
-        // cell text doesn't bleed into the main flow and so the table
-        // structure is preserved for the deferred grid render.
-        if let Some(ts) = table_state.as_mut() {
-            match event {
-                Event::Start(Tag::TableHead) => ts.in_header = true,
-                Event::End(TagEnd::TableHead) => ts.in_header = false,
-                Event::Start(Tag::TableRow) | Event::Start(Tag::TableCell) => {}
-                Event::End(TagEnd::TableRow) => {
-                    let row = std::mem::take(&mut ts.current_row);
-                    ts.rows.push(row);
-                }
-                Event::End(TagEnd::TableCell) => {
-                    let cell = std::mem::take(&mut ts.current_cell);
-                    if ts.in_header {
-                        ts.header.push(cell);
-                    } else {
-                        ts.current_row.push(cell);
-                    }
-                }
-                Event::End(TagEnd::Table) => {
-                    let finished = table_state.take().unwrap();
-                    table_counter += 1;
-                    render_table(ui, finished, table_counter, scroll_to_match);
-                    ui.add_space(8.0);
-                }
-                Event::Start(Tag::Strong) => fmt.bold = true,
-                Event::End(TagEnd::Strong) => fmt.bold = false,
-                Event::Start(Tag::Emphasis) => fmt.italic = true,
-                Event::End(TagEnd::Emphasis) => fmt.italic = false,
-                Event::Start(Tag::Strikethrough) => fmt.strikethrough = true,
-                Event::End(TagEnd::Strikethrough) => fmt.strikethrough = false,
-                Event::Text(text) => {
-                    let mut cell_fmt = fmt.clone();
-                    if ts.in_header {
-                        cell_fmt.bold = true;
-                    }
-                    if append_highlighted_text(
-                        &mut ts.current_cell,
-                        &text,
-                        range,
-                        content,
-                        search,
-                        &cell_fmt,
-                        ui,
-                    ) {
-                        ts.has_current_match = true;
-                    }
-                }
-                Event::Code(code) => {
-                    let mut code_fmt = fmt.clone();
-                    code_fmt.code = true;
-                    if ts.in_header {
-                        code_fmt.bold = true;
-                    }
-                    if append_highlighted_text(
-                        &mut ts.current_cell,
-                        &code,
-                        range,
-                        content,
-                        search,
-                        &code_fmt,
-                        ui,
-                    ) {
-                        ts.has_current_match = true;
-                    }
-                }
-                Event::SoftBreak => {
-                    let tf = fmt.to_text_format(ui);
-                    ts.current_cell.append(" ", 0.0, tf);
-                }
-                Event::HardBreak => {
-                    let tf = fmt.to_text_format(ui);
-                    ts.current_cell.append("\n", 0.0, tf);
-                }
-                _ => {}
-            }
-            continue;
-        }
-
-        match event {
-            Event::Start(Tag::Table(_)) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                table_state = Some(TableState::default());
-            }
-            // Block-level elements
-            Event::Start(Tag::Heading { level, .. }) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                ui.add_space(12.0);
-                fmt.heading = Some(level);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                fmt.heading = None;
-                ui.add_space(6.0);
-            }
-            Event::Start(Tag::Paragraph) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-            }
-            Event::End(TagEnd::Paragraph) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                ui.add_space(8.0);
-            }
-            Event::Start(Tag::CodeBlock(kind)) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                in_code_block = true;
-                code_block_text.clear();
-                code_block_source_start = range.start;
-                code_block_lang = match &kind {
-                    CodeBlockKind::Fenced(lang) => lang.split_whitespace().next().unwrap_or("").to_string(),
-                    CodeBlockKind::Indented => String::new(),
-                };
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-                let code_text = std::mem::take(&mut code_block_text);
-                render_code_block(ui, &code_text, &code_block_lang, search, content, code_block_source_start, scroll_to_match, is_dark);
-                ui.add_space(8.0);
-            }
-            Event::Start(Tag::List(start)) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                list_stack.push(start);
-            }
-            Event::End(TagEnd::List(_)) => {
-                list_stack.pop();
-                if list_stack.is_empty() {
-                    ui.add_space(8.0);
-                }
-            }
-            Event::Start(Tag::Item) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                need_list_marker = true;
-            }
-            Event::End(TagEnd::Item) => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-            }
-            Event::Rule => {
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-                ui.separator();
-            }
-
-            // Inline formatting
-            Event::Start(Tag::Strong) => fmt.bold = true,
-            Event::End(TagEnd::Strong) => fmt.bold = false,
-            Event::Start(Tag::Emphasis) => fmt.italic = true,
-            Event::End(TagEnd::Emphasis) => fmt.italic = false,
-            Event::Start(Tag::Strikethrough) => fmt.strikethrough = true,
-            Event::End(TagEnd::Strikethrough) => fmt.strikethrough = false,
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                fmt.link = true;
-                current_link_url = Some(dest_url.to_string());
-                // Flush before link so we can make the link text clickable
-                flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-                job_has_current_match = false;
-            }
-            Event::End(TagEnd::Link) => {
-                // Flush the link text and make it clickable
-                if !job.text.is_empty() {
-                    let mut j = std::mem::take(&mut job);
-                    j.wrap.max_width = ui.available_width();
-                    let response = ui.add(
-                        egui::Label::new(j)
-                            .selectable(true)
-                            .sense(egui::Sense::click()),
-                    );
-                    if scroll_to_match && job_has_current_match {
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    if response.clicked() {
-                        if let Some(ref url) = current_link_url {
-                            link_action = Some(resolve_link(url, base_dir));
-                        }
-                    }
-                    if response.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    job_has_current_match = false;
-                }
-                fmt.link = false;
-                current_link_url = None;
-            }
-
-            // Text content
-            Event::Text(text) => {
-                if in_code_block {
-                    code_block_text.push_str(&text);
-                    continue;
-                }
-
-                if need_list_marker {
-                    let indent = "  ".repeat(list_stack.len().saturating_sub(1));
-                    let marker = if let Some(Some(n)) = list_stack.last_mut() {
-                        let m = format!("{}{}. ", indent, n);
-                        *n += 1;
-                        m
-                    } else {
-                        format!("{}• ", indent)
-                    };
-                    let marker_tf = fmt.to_text_format(ui);
-                    job.append(&marker, 0.0, marker_tf);
-                    need_list_marker = false;
-                }
-
-                if append_highlighted_text(&mut job, &text, range, content, search, &fmt, ui) {
-                    job_has_current_match = true;
-                }
-            }
-            Event::Code(code) => {
-                let mut code_fmt = fmt.clone();
-                code_fmt.code = true;
-                if append_highlighted_text(&mut job, &code, range, content, search, &code_fmt, ui)
-                {
-                    job_has_current_match = true;
-                }
-            }
-            Event::SoftBreak => {
-                let tf = fmt.to_text_format(ui);
-                job.append(" ", 0.0, tf);
-            }
-            Event::HardBreak => {
-                job.append("\n", 0.0, fmt.to_text_format(ui));
-            }
-
-            _ => {}
-        }
-    }
-
-    flush_job(ui, &mut job, scroll_to_match && job_has_current_match);
-
-    link_action
+pub struct RenderParams<'a> {
+    pub search: &'a SearchState,
+    pub palette: Palette,
+    pub is_dark: bool,
+    pub base_dir: Option<&'a Path>,
+    /// Scroll so the current search match is visible.
+    pub scroll_to_match: bool,
+    /// Scroll so this heading (by document index) is at the top.
+    pub scroll_to_heading: Option<usize>,
+    /// Render soft breaks (single newlines in a paragraph) as line breaks.
+    pub preserve_line_breaks: bool,
 }
 
-fn resolve_link(url: &str, base_dir: Option<&std::path::Path>) -> LinkAction {
-    // External URLs: open in browser
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-        return LinkAction::OpenUrl(url.to_string());
-    }
-
-    // Relative paths: resolve against the current file's directory
-    if let Some(base) = base_dir {
-        let clean_url = url.split('#').next().unwrap_or(url);
-        let target = base.join(clean_url);
-        if clean_url.ends_with(".md") || clean_url.ends_with(".markdown") || clean_url.ends_with(".mdx") {
-            return LinkAction::NavigateFile(target);
-        }
-    }
-
-    LinkAction::OpenUrl(url.to_string())
+#[derive(Default)]
+pub struct RenderOutput {
+    pub link: Option<LinkAction>,
+    /// URL under the pointer, for the status bar.
+    pub hovered_link: Option<String>,
+    /// Heading the reader is currently in (for the outline).
+    pub active_heading: Option<usize>,
 }
 
-fn render_code_block(
-    ui: &mut egui::Ui,
-    code_text: &str,
-    lang: &str,
-    search: &SearchState,
-    content: &str,
-    source_start: usize,
-    scroll_to_match: bool,
-    is_dark: bool,
-) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(4.0)
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            let mut code_job = LayoutJob::default();
-            let mut has_current = false;
+struct Ctx<'a> {
+    p: RenderParams<'a>,
+    out: RenderOutput,
+    heading_tops: Vec<f32>,
+    code_id: usize,
+    table_id: usize,
+    list_depth: usize,
+}
 
-            let ss = syntax_set();
-            let ts = theme_set();
-            let theme_name = if is_dark { "base16-ocean.dark" } else { "base16-ocean.light" };
-            let theme = &ts.themes[theme_name];
+#[derive(Clone, Copy)]
+struct Env {
+    size: f32,
+    color: Color32,
+}
 
-            let syntax = if !lang.is_empty() {
-                ss.find_syntax_by_token(lang)
+pub fn render_document(ui: &mut Ui, doc: &Document, params: RenderParams) -> RenderOutput {
+    let color = params.palette.text;
+    let mut cx = Ctx {
+        p: params,
+        out: RenderOutput::default(),
+        heading_tops: vec![f32::NAN; doc.headings.len()],
+        code_id: 0,
+        table_id: 0,
+        list_depth: 0,
+    };
+    let env = Env {
+        size: BODY_SIZE,
+        color,
+    };
+    render_blocks(ui, &doc.blocks, &mut cx, env);
+
+    // The active heading is the last one whose top has scrolled past a
+    // line just below the top of the viewport.
+    let threshold = ui.clip_rect().top() + 80.0;
+    cx.out.active_heading = cx
+        .heading_tops
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.is_finite() && **t <= threshold)
+        .map(|(i, _)| i)
+        .last()
+        .or(if doc.headings.is_empty() { None } else { Some(0) });
+    cx.out
+}
+
+// ── Block layout ────────────────────────────────────────────────────────
+
+/// Vertical gap between two consecutive blocks.
+fn gap(prev: &Block, cur: &Block, env: Env) -> f32 {
+    match (prev, cur) {
+        (_, Block::Heading { level, .. }) => {
+            if *level <= 2 {
+                BODY_SIZE * 1.8
             } else {
-                None
+                BODY_SIZE * 1.3
             }
-            .unwrap_or_else(|| ss.find_syntax_plain_text());
+        }
+        (Block::Heading { .. }, _) => BODY_SIZE * 0.6,
+        (Block::Paragraph { tight: true, .. }, _) => env.size * 0.3,
+        _ => env.size * 0.9,
+    }
+}
 
-            // Compute search match ranges relative to this code block
-            let (src_pos, search_matches) = if search.has_matches() {
-                let source_slice = &content[source_start..];
-                let text_offset = source_slice.find(code_text).unwrap_or(0);
-                let sp = source_start + text_offset;
-                // Pre-compute which matches overlap this block
-                let matches: Vec<(usize, usize, bool)> = search
-                    .matches
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.end > sp && m.start < sp + code_text.len())
-                    .map(|(idx, m)| {
-                        let start = m.start.saturating_sub(sp).min(code_text.len());
-                        let end = (m.end - sp).min(code_text.len());
-                        let is_current = search.current_match == Some(idx);
-                        (start, end, is_current)
-                    })
-                    .collect();
-                (sp, matches)
+fn render_blocks(ui: &mut Ui, blocks: &[Block], cx: &mut Ctx, env: Env) {
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(gap(&blocks[i - 1], block, env));
+        }
+        render_block(ui, block, cx, env);
+    }
+}
+
+fn render_block(ui: &mut Ui, block: &Block, cx: &mut Ctx, env: Env) {
+    let p = cx.p.palette;
+    match block {
+        Block::Paragraph { inline, center, .. } => {
+            if *center {
+                ui.vertical_centered(|ui| render_inline(ui, inline, cx, TextBase::body(env)));
             } else {
-                (0, Vec::new())
+                render_inline(ui, inline, cx, TextBase::body(env));
+            }
+        }
+        Block::Heading {
+            level,
+            inline,
+            index,
+        } => render_heading(ui, *level, inline, *index, cx),
+        Block::Code {
+            lang,
+            text,
+            src_start,
+        } => render_code(ui, lang, text, *src_start, cx, env),
+        Block::List { start, items } => render_list(ui, *start, items, cx, env),
+        Block::Quote { callout, blocks } => render_quote(ui, *callout, blocks, cx, env),
+        Block::Table {
+            aligns,
+            header,
+            rows,
+        } => render_table(ui, aligns, header, rows, cx, env),
+        Block::Rule => {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), env.size), Sense::hover());
+            ui.painter()
+                .hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.border));
+        }
+        Block::Footnote { label, blocks } => {
+            let small = Env {
+                size: env.size * 0.88,
+                color: p.muted,
             };
-
-            let font_size = 15.0;
-            let font_id = FontId::new(font_size, FontFamily::Monospace);
-
-            let mut highlighter = HighlightLines::new(syntax, theme);
-            let mut char_offset: usize = 0; // byte offset within code_text
-
-            for line in syntect::util::LinesWithEndings::from(code_text) {
-                let regions = highlighter
-                    .highlight_line(line, ss)
-                    .unwrap_or_default();
-
-                for (style, text) in regions {
-                    let seg_start = char_offset;
-                    let seg_end = char_offset + text.len();
-
-                    if search_matches.is_empty() {
-                        // No search — just syntax colors
-                        let tf = syntect_style_to_format(&style, &font_id, ui);
-                        code_job.append(text, 0.0, tf);
-                    } else {
-                        // Interleave syntax colors with search highlights
-                        let mut pos = 0usize;
-                        for &(m_start, m_end, is_current) in &search_matches {
-                            if m_end <= seg_start || m_start >= seg_end {
-                                continue;
-                            }
-                            let overlap_start = if m_start > seg_start { m_start - seg_start } else { 0 };
-                            let overlap_end = if m_end < seg_end { m_end - seg_start } else { text.len() };
-                            let overlap_start = overlap_start.min(text.len());
-                            let overlap_end = overlap_end.min(text.len());
-
-                            if overlap_start > pos {
-                                let tf = syntect_style_to_format(&style, &font_id, ui);
-                                code_job.append(&text[pos..overlap_start], 0.0, tf);
-                            }
-                            if overlap_start < overlap_end {
-                                if is_current {
-                                    has_current = true;
-                                }
-                                let mut tf = syntect_style_to_format(&style, &font_id, ui);
-                                tf.background = if is_current {
-                                    Color32::from_rgb(255, 165, 0)
-                                } else {
-                                    Color32::from_rgb(255, 255, 0)
-                                };
-                                tf.color = Color32::BLACK;
-                                code_job.append(&text[overlap_start..overlap_end], 0.0, tf);
-                            }
-                            pos = overlap_end;
-                        }
-                        if pos < text.len() {
-                            let tf = syntect_style_to_format(&style, &font_id, ui);
-                            code_job.append(&text[pos..], 0.0, tf);
-                        }
-                    }
-
-                    char_offset = seg_end;
-                }
-            }
-
-            // Suppress the unused variable warning
-            let _ = src_pos;
-
-            code_job.wrap.max_width = ui.available_width();
-            let response = ui.label(code_job);
-            if scroll_to_match && has_current {
-                response.scroll_to_me(Some(egui::Align::Center));
-            }
-        });
-}
-
-fn syntect_style_to_format(style: &SyntectStyle, font_id: &FontId, _ui: &egui::Ui) -> TextFormat {
-    let fg = style.foreground;
-    TextFormat {
-        font_id: font_id.clone(),
-        color: Color32::from_rgb(fg.r, fg.g, fg.b),
-        line_height: Some(font_id.size * 1.35),
-        ..Default::default()
+            ui.horizontal_top(|ui| {
+                let w = small.size * 2.2;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(w, small.size * 1.55), Sense::hover());
+                ui.painter().text(
+                    rect.right_center() - egui::vec2(4.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{}.", label),
+                    body_font(small.size, false),
+                    p.muted,
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| render_blocks(ui, blocks, cx, small),
+                );
+            });
+        }
     }
 }
 
-#[derive(Clone, Default)]
-struct FormatState {
+fn render_heading(ui: &mut Ui, level: u8, inline: &Inline, index: usize, cx: &mut Ctx) {
+    let p = cx.p.palette;
+    let scale = match level {
+        1 => 2.0,
+        2 => 1.55,
+        3 => 1.3,
+        4 => 1.12,
+        5 => 1.0,
+        _ => 0.9,
+    };
+    let base = TextBase {
+        size: BODY_SIZE * scale,
+        color: if level >= 6 { p.muted } else { p.heading },
+        bold: true,
+        line_height: 1.3,
+    };
+    let top = ui.cursor().top();
+    let resp = render_inline(ui, inline, cx, base);
+    if let Some(t) = cx.heading_tops.get_mut(index) {
+        *t = top;
+    }
+    if cx.p.scroll_to_heading == Some(index) {
+        let rect = resp
+            .map(|r| r.rect)
+            .unwrap_or_else(|| Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0)));
+        ui.scroll_to_rect(rect.expand(12.0), Some(Align::TOP));
+    }
+    if level <= 2 {
+        ui.add_space(BODY_SIZE * 0.35);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.border));
+    }
+}
+
+// ── Inline text ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct TextBase {
+    size: f32,
+    color: Color32,
     bold: bool,
-    italic: bool,
-    strikethrough: bool,
-    code: bool,
-    heading: Option<HeadingLevel>,
-    link: bool,
+    /// Line height as a multiple of `size`.
+    line_height: f32,
 }
 
-impl FormatState {
-    fn to_text_format(&self, ui: &egui::Ui) -> TextFormat {
-        let size = match self.heading {
-            Some(HeadingLevel::H1) => 30.0,
-            Some(HeadingLevel::H2) => 26.0,
-            Some(HeadingLevel::H3) => 22.0,
-            Some(HeadingLevel::H4) => 19.0,
-            Some(HeadingLevel::H5) => 17.0,
-            Some(HeadingLevel::H6) => 15.0,
-            None => 17.0,
-        };
-
-        let family = if self.code {
-            FontFamily::Monospace
-        } else {
-            FontFamily::Proportional
-        };
-
-        let color = if self.link {
-            Color32::from_rgb(66, 133, 244)
-        } else {
-            ui.visuals().text_color()
-        };
-
-        let mut format = TextFormat {
-            font_id: FontId::new(size, family),
-            color,
-            line_height: Some(size * 1.35),
-            ..Default::default()
-        };
-
-        if self.italic {
-            format.italics = true;
+impl TextBase {
+    fn body(env: Env) -> Self {
+        Self {
+            size: env.size,
+            color: env.color,
+            bold: false,
+            line_height: 1.6,
         }
-
-        if self.strikethrough {
-            format.strikethrough = Stroke::new(1.0, color);
-        }
-
-        if self.link {
-            format.underline = Stroke::new(1.0, color);
-        }
-
-        if self.code && self.heading.is_none() {
-            format.background = ui.visuals().code_bg_color;
-        }
-
-        format
-    }
-
-    fn to_text_format_highlighted(&self, ui: &egui::Ui, is_current: bool) -> TextFormat {
-        let mut fmt = self.to_text_format(ui);
-        fmt.background = if is_current {
-            Color32::from_rgb(255, 165, 0) // Orange for current match
-        } else {
-            Color32::from_rgb(255, 255, 0) // Yellow for other matches
-        };
-        fmt.color = Color32::BLACK;
-        fmt
     }
 }
 
 #[derive(Default)]
-struct TableState {
-    in_header: bool,
-    header: Vec<LayoutJob>,
-    rows: Vec<Vec<LayoutJob>>,
-    current_row: Vec<LayoutJob>,
-    current_cell: LayoutJob,
-    has_current_match: bool,
+struct InlineJob {
+    job: LayoutJob,
+    /// Link targets by character range within `job.text`.
+    links: Vec<(Range<usize>, String)>,
+    chars: usize,
+    has_current: bool,
 }
 
-fn render_table(
-    ui: &mut egui::Ui,
-    state: TableState,
-    table_id: usize,
-    scroll_to_match: bool,
-) {
-    let TableState {
-        header,
-        rows,
-        has_current_match,
-        ..
-    } = state;
+impl InlineJob {
+    fn push(&mut self, text: &str, format: TextFormat, link: Option<&String>) {
+        let n = text.chars().count();
+        if let Some(url) = link {
+            self.links.push((self.chars..self.chars + n, url.clone()));
+        }
+        self.chars += n;
+        self.job.append(text, 0.0, format);
+    }
+}
 
-    if header.is_empty() && rows.is_empty() {
+fn text_format(style: InlineStyle, link: bool, base: TextBase, p: &Palette) -> TextFormat {
+    let size = base.size
+        * if style.superscript {
+            0.72
+        } else if style.code {
+            0.88
+        } else {
+            1.0
+        };
+    let family = if style.code {
+        FontFamily::Monospace
+    } else if style.bold || base.bold {
+        bold_family()
+    } else {
+        FontFamily::Proportional
+    };
+    let color = if link {
+        p.link
+    } else if style.code {
+        p.code_text
+    } else {
+        base.color
+    };
+    let mut f = TextFormat {
+        font_id: FontId::new(size, family),
+        color,
+        line_height: Some(base.size * base.line_height),
+        italics: style.italic,
+        ..Default::default()
+    };
+    if style.superscript {
+        f.valign = Align::TOP;
+    }
+    if style.strike {
+        f.strikethrough = Stroke::new(1.0_f32, color);
+    }
+    if link {
+        f.underline = Stroke::new(1.0_f32, color.gamma_multiply(0.45));
+    }
+    if style.code {
+        f.background = p.code_bg;
+        f.expand_bg = 2.0;
+    }
+    f
+}
+
+/// Search matches overlapping `src`, as byte ranges local to the text,
+/// plus whether each is the current match.
+fn local_matches(
+    search: &SearchState,
+    src: &Range<usize>,
+    text: &str,
+) -> Vec<(usize, usize, bool)> {
+    search
+        .matches
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.end > src.start && m.start < src.end)
+        .filter_map(|(i, m)| {
+            let s = m.start.saturating_sub(src.start).min(text.len());
+            let e = (m.end - src.start).min(text.len());
+            (s < e && text.is_char_boundary(s) && text.is_char_boundary(e))
+                .then_some((s, e, search.current_match == Some(i)))
+        })
+        .collect()
+}
+
+fn append_text(
+    ij: &mut InlineJob,
+    text: &str,
+    style: InlineStyle,
+    link: Option<&String>,
+    src: Option<&Range<usize>>,
+    base: TextBase,
+    cx: &Ctx,
+) {
+    let p = &cx.p.palette;
+    let fmt = text_format(style, link.is_some(), base, p);
+    let matches = match src {
+        Some(r) if cx.p.search.has_matches() => local_matches(cx.p.search, r, text),
+        _ => Vec::new(),
+    };
+    if matches.is_empty() {
+        ij.push(text, fmt, link);
         return;
     }
+    let mut pos = 0;
+    for (s, e, current) in matches {
+        if s < pos {
+            continue;
+        }
+        if s > pos {
+            ij.push(&text[pos..s], fmt.clone(), link);
+        }
+        let mut hl = fmt.clone();
+        hl.background = if current { p.search_current } else { p.search };
+        hl.color = Color32::BLACK;
+        ij.has_current |= current;
+        ij.push(&text[s..e], hl, link);
+        pos = e;
+    }
+    if pos < text.len() {
+        ij.push(&text[pos..], fmt, link);
+    }
+}
 
+/// Lay out inline spans as wrapped text. Runs of images are rendered as
+/// their own (wrapping) row between text segments. Returns the response
+/// of the last text label, if any.
+fn render_inline(
+    ui: &mut Ui,
+    inline: &Inline,
+    cx: &mut Ctx,
+    base: TextBase,
+) -> Option<egui::Response> {
+    let mut last = None;
+    let mut ij = InlineJob::default();
+    let mut i = 0;
+    while i < inline.len() {
+        match &inline[i] {
+            Span::Text {
+                text,
+                style,
+                link,
+                src,
+            } => append_text(&mut ij, text, *style, link.as_ref(), src.as_ref(), base, cx),
+            Span::SoftBreak => {
+                let f = text_format(InlineStyle::default(), false, base, &cx.p.palette);
+                ij.push(if cx.p.preserve_line_breaks { "\n" } else { " " }, f, None);
+            }
+            Span::HardBreak => {
+                let f = text_format(InlineStyle::default(), false, base, &cx.p.palette);
+                ij.push("\n", f, None);
+            }
+            Span::Image { .. } => {
+                // Collect the run of images (ignoring whitespace between them).
+                let mut j = i;
+                let mut images = Vec::new();
+                while j < inline.len() {
+                    match &inline[j] {
+                        Span::Image {
+                            url,
+                            alt,
+                            link,
+                            width,
+                        } => images.push((url, alt, link, *width)),
+                        Span::SoftBreak => {}
+                        Span::Text { text, .. } if text.trim().is_empty() => {}
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if let Some(r) = emit_text(ui, std::mem::take(&mut ij), cx, base) {
+                    last = Some(r);
+                }
+                // egui ignores main-axis centering in wrapping rows, so for
+                // centered blocks pad the row by the measured image widths.
+                let centered = ui.layout().horizontal_align() == Align::Center;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    let avail = ui.available_width();
+                    let built: Vec<_> = images
+                        .into_iter()
+                        .map(|(url, alt, link, width)| {
+                            (make_image(url, width, avail, link.is_some(), cx), alt, link)
+                        })
+                        .collect();
+                    if centered {
+                        let sizes: Option<Vec<f32>> = built
+                            .iter()
+                            .map(|(img, _, _)| {
+                                img.load_and_calc_size(ui, egui::vec2(avail, f32::INFINITY))
+                                    .map(|s| s.x)
+                            })
+                            .collect();
+                        if let Some(sizes) = sizes {
+                            let total = sizes.iter().sum::<f32>()
+                                + 6.0 * sizes.len().saturating_sub(1) as f32;
+                            if total < avail {
+                                ui.add_space((avail - total) / 2.0);
+                            }
+                        }
+                    }
+                    for (img, alt, link) in built {
+                        show_image(ui, img, alt, link.as_ref(), cx);
+                    }
+                });
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if let Some(r) = emit_text(ui, ij, cx, base) {
+        last = Some(r);
+    }
+    last
+}
+
+fn emit_text(ui: &mut Ui, ij: InlineJob, cx: &mut Ctx, base: TextBase) -> Option<egui::Response> {
+    // Drop pure-whitespace leftovers (e.g. the space after an image run).
+    if ij.job.text.trim().is_empty() {
+        return None;
+    }
+    let InlineJob {
+        mut job,
+        links,
+        has_current,
+        ..
+    } = ij;
+    job.wrap.max_width = ui.available_width();
+    job.halign = ui.layout().horizontal_placement();
+
+    let sense = if links.is_empty() {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let (pos, galley, response) = egui::Label::new(job)
+        .selectable(true)
+        .sense(sense)
+        .layout_in_ui(ui);
+
+    if !links.is_empty() {
+        if let Some(hover) = response.hover_pos() {
+            let local = hover - pos;
+            let c = galley.cursor_from_pos(local);
+            // cursor_from_pos snaps to the nearest boundary, so the glyph
+            // under the pointer is either before or after the cursor.
+            let hit = [c.index.saturating_sub(1), c.index].into_iter().find(|&idx| {
+                let a = galley.pos_from_cursor(CCursor::new(idx));
+                let b = galley.pos_from_cursor(CCursor::new(idx + 1));
+                (a.top() - b.top()).abs() < 0.5
+                    && local.x >= a.left().min(b.left())
+                    && local.x <= a.left().max(b.left())
+                    && local.y >= a.top()
+                    && local.y <= a.bottom()
+            });
+            if let Some(url) = hit.and_then(|idx| {
+                links
+                    .iter()
+                    .find(|(r, _)| r.contains(&idx))
+                    .map(|(_, u)| u.clone())
+            }) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    cx.out.link = Some(resolve_link(&url, cx.p.base_dir));
+                }
+                cx.out.hovered_link = Some(url);
+            }
+        }
+    }
+
+    if has_current && cx.p.scroll_to_match {
+        response.scroll_to_me(Some(Align::Center));
+    }
+
+    if ui.is_rect_visible(response.rect) {
+        egui::text_selection::LabelSelectionState::label_text_selection(
+            ui,
+            &response,
+            pos,
+            galley,
+            base.color,
+            Stroke::NONE,
+        );
+    }
+    Some(response)
+}
+
+fn resolve_link(url: &str, base_dir: Option<&Path>) -> LinkAction {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+        return LinkAction::OpenUrl(url.to_string());
+    }
+    if let Some(base) = base_dir {
+        let clean = url.split('#').next().unwrap_or(url);
+        let lower = clean.to_ascii_lowercase();
+        if lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx") {
+            return LinkAction::NavigateFile(base.join(percent_decode(clean)));
+        }
+        if !clean.is_empty() && !url.starts_with('#') {
+            return LinkAction::OpenUrl(base.join(percent_decode(clean)).display().to_string());
+        }
+    }
+    LinkAction::OpenUrl(url.to_string())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ── Images ──────────────────────────────────────────────────────────────
+
+fn image_uri(url: &str, base_dir: Option<&Path>) -> String {
+    if url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("file://")
+        || url.starts_with("data:")
+    {
+        return url.to_string();
+    }
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let path = PathBuf::from(percent_decode(clean));
+    let abs = match base_dir {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path,
+    };
+    format!("file://{}", abs.display())
+}
+
+fn make_image<'a>(
+    url: &str,
+    width: Option<f32>,
+    avail: f32,
+    clickable: bool,
+    cx: &Ctx,
+) -> egui::Image<'a> {
+    let max_w = width.map_or(avail, |w| w.min(avail));
+    let mut img = egui::Image::from_uri(image_uri(url, cx.p.base_dir))
+        .fit_to_original_size(1.0)
+        .max_width(max_w)
+        .corner_radius(4.0);
+    if clickable {
+        img = img.sense(Sense::click());
+    }
+    img
+}
+
+fn show_image(ui: &mut Ui, img: egui::Image, alt: &str, link: Option<&String>, cx: &mut Ctx) {
+    let mut resp = ui.add(img);
+    if !alt.is_empty() {
+        resp = resp.on_hover_text(alt);
+    }
+    if let Some(url) = link {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            cx.out.hovered_link = Some(url.clone());
+        }
+        if resp.clicked() {
+            cx.out.link = Some(resolve_link(url, cx.p.base_dir));
+        }
+    }
+}
+
+// ── Lists ───────────────────────────────────────────────────────────────
+
+fn render_list(ui: &mut Ui, start: Option<u64>, items: &[Item], cx: &mut Ctx, env: Env) {
+    let p = cx.p.palette;
+    let depth = cx.list_depth;
+    cx.list_depth += 1;
+
+    let loose = items.iter().any(|it| {
+        it.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Paragraph { tight: false, .. }))
+    });
+    let has_tasks = items.iter().any(|it| it.task.is_some());
+    let marker_w = match start {
+        Some(n) => {
+            let digits = (n + items.len() as u64).to_string().len() as f32;
+            env.size * (0.62 * digits + 0.9)
+        }
+        None if has_tasks => env.size * 1.7,
+        None => env.size * 1.4,
+    };
+    let line_h = env.size * 1.6;
+
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(if loose { env.size * 0.6 } else { env.size * 0.2 });
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(marker_w, line_h), Sense::hover());
+            let painter = ui.painter();
+            let cy = rect.center().y;
+            match (item.task, start) {
+                (Some(done), _) => {
+                    let s = env.size * 0.85;
+                    let r = Rect::from_center_size(
+                        egui::pos2(rect.right() - s * 0.5 - env.size * 0.55, cy),
+                        egui::vec2(s, s),
+                    );
+                    if done {
+                        painter.rect_filled(r, 3.0, p.accent);
+                        let pts = [
+                            egui::pos2(r.left() + s * 0.22, r.center().y),
+                            egui::pos2(r.left() + s * 0.42, r.bottom() - s * 0.25),
+                            egui::pos2(r.right() - s * 0.2, r.top() + s * 0.27),
+                        ];
+                        painter.line(pts.to_vec(), Stroke::new(1.8_f32, p.bg));
+                    } else {
+                        painter.rect_stroke(
+                            r,
+                            3.0,
+                            Stroke::new(1.5_f32, p.muted),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                (None, Some(n)) => {
+                    painter.text(
+                        egui::pos2(rect.right() - env.size * 0.45, cy),
+                        Align2::RIGHT_CENTER,
+                        format!("{}.", n + i as u64),
+                        body_font(env.size, false),
+                        p.muted,
+                    );
+                }
+                (None, None) => {
+                    let c = egui::pos2(rect.right() - env.size * 0.7, cy);
+                    let r = env.size * 0.17;
+                    match depth % 3 {
+                        0 => {
+                            painter.circle_filled(c, r, p.muted);
+                        }
+                        1 => {
+                            painter.circle_stroke(c, r, Stroke::new(1.2_f32, p.muted));
+                        }
+                        _ => {
+                            painter.rect_filled(
+                                Rect::from_center_size(c, egui::vec2(r * 1.8, r * 1.8)),
+                                0.0,
+                                p.muted,
+                            );
+                        }
+                    }
+                }
+            }
+            let item_env = if item.task == Some(true) {
+                Env {
+                    color: p.muted,
+                    ..env
+                }
+            } else {
+                env
+            };
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    render_blocks(ui, &item.blocks, cx, item_env);
+                },
+            );
+        });
+    }
+    cx.list_depth -= 1;
+}
+
+// ── Quotes & callouts ───────────────────────────────────────────────────
+
+fn render_quote(ui: &mut Ui, callout: Option<Callout>, blocks: &[Block], cx: &mut Ctx, env: Env) {
+    let p = cx.p.palette;
+    let (bar, title) = match callout {
+        None => (p.quote_bar, None),
+        Some(Callout::Note) => (p.note, Some("ℹ  Note")),
+        Some(Callout::Tip) => (p.tip, Some("💡  Tip")),
+        Some(Callout::Important) => (p.important, Some("❗  Important")),
+        Some(Callout::Warning) => (p.warning, Some("⚠  Warning")),
+        Some(Callout::Caution) => (p.caution, Some("🛑  Caution")),
+    };
+    let fill = if callout.is_some() {
+        bar.gamma_multiply(0.08)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let inner_env = Env {
+        color: if callout.is_some() { env.color } else { p.muted },
+        ..env
+    };
+    let resp = egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(4.0)
+        .inner_margin(Margin {
+            left: 18,
+            right: 12,
+            top: if callout.is_some() { 10 } else { 2 },
+            bottom: if callout.is_some() { 10 } else { 2 },
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(t) = title {
+                ui.label(
+                    egui::RichText::new(t)
+                        .font(body_font(env.size * 0.95, true))
+                        .color(bar),
+                );
+                ui.add_space(env.size * 0.35);
+            }
+            render_blocks(ui, blocks, cx, inner_env);
+        });
+    let r = resp.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.0, r.bottom())),
+        1.5,
+        bar,
+    );
+}
+
+// ── Code blocks ─────────────────────────────────────────────────────────
+
+fn render_code(
+    ui: &mut Ui,
+    lang: &str,
+    text: &str,
+    src_start: Option<usize>,
+    cx: &mut Ctx,
+    env: Env,
+) {
+    let p = cx.p.palette;
+    let id = cx.code_id;
+    cx.code_id += 1;
+    let font = FontId::new(env.size * 0.85, FontFamily::Monospace);
+
+    egui::Frame::NONE
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(6.0)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // Header: language tag + copy button
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(if lang.is_empty() { "text" } else { lang })
+                        .font(body_font(12.0, false))
+                        .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mem_id = egui::Id::new(("code_copied", id));
+                    let now = ui.input(|i| i.time);
+                    let copied_at: Option<f64> = ui.data(|d| d.get_temp(mem_id));
+                    let recently = copied_at.is_some_and(|t| now - t < 1.5);
+                    let label = if recently { "✔ Copied" } else { "Copy" };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .font(body_font(12.0, false))
+                            .color(p.muted),
+                    )
+                    .frame(false);
+                    if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ui.ctx().copy_text(text.to_string());
+                        ui.data_mut(|d| d.insert_temp(mem_id, now));
+                    }
+                    if recently {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            let (job, has_current) = highlight_code(text, lang, src_start, &font, cx);
+            egui::ScrollArea::horizontal()
+                .id_salt(("code_scroll", id))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let resp = ui.add(egui::Label::new(job).selectable(true).extend());
+                    if has_current && cx.p.scroll_to_match {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                });
+        });
+}
+
+fn highlight_code(
+    text: &str,
+    lang: &str,
+    src_start: Option<usize>,
+    font: &FontId,
+    cx: &Ctx,
+) -> (LayoutJob, bool) {
+    let p = cx.p.palette;
+    let ss = syntax_set();
+    let theme = &theme_set().themes[if cx.p.is_dark {
+        "base16-ocean.dark"
+    } else {
+        "InspiredGitHub"
+    }];
+    let syntax = (!lang.is_empty())
+        .then(|| ss.find_syntax_by_token(lang))
+        .flatten();
+    let plain = syntax.is_none();
+    let syntax = syntax.unwrap_or_else(|| ss.find_syntax_plain_text());
+
+    let matches = match src_start {
+        Some(s) if cx.p.search.has_matches() => {
+            local_matches(cx.p.search, &(s..s + text.len()), text)
+        }
+        _ => Vec::new(),
+    };
+
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut has_current = false;
+    let mut hl = HighlightLines::new(syntax, theme);
+    let mut offset = 0usize;
+
+    let fmt_for = |style: &SyntectStyle| -> TextFormat {
+        let c = style.foreground;
+        TextFormat {
+            font_id: font.clone(),
+            color: if plain {
+                p.text
+            } else {
+                Color32::from_rgb(c.r, c.g, c.b)
+            },
+            line_height: Some(font.size * 1.55),
+            ..Default::default()
+        }
+    };
+
+    for line in syntect::util::LinesWithEndings::from(text) {
+        let regions = hl.highlight_line(line, ss).unwrap_or_default();
+        for (style, seg) in regions {
+            let seg_start = offset;
+            let seg_end = offset + seg.len();
+            let mut pos = 0;
+            for &(ms, me, current) in &matches {
+                if me <= seg_start || ms >= seg_end {
+                    continue;
+                }
+                let a = ms.saturating_sub(seg_start).max(pos).min(seg.len());
+                let b = (me - seg_start).min(seg.len());
+                if a >= b || !seg.is_char_boundary(a) || !seg.is_char_boundary(b) {
+                    continue;
+                }
+                if a > pos {
+                    job.append(&seg[pos..a], 0.0, fmt_for(&style));
+                }
+                let mut f = fmt_for(&style);
+                f.background = if current { p.search_current } else { p.search };
+                f.color = Color32::BLACK;
+                has_current |= current;
+                job.append(&seg[a..b], 0.0, f);
+                pos = b;
+            }
+            if pos < seg.len() {
+                job.append(&seg[pos..], 0.0, fmt_for(&style));
+            }
+            offset = seg_end;
+        }
+    }
+    (job, has_current)
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────
+
+fn render_table(
+    ui: &mut Ui,
+    aligns: &[Alignment],
+    header: &[Inline],
+    rows: &[Vec<Inline>],
+    cx: &mut Ctx,
+    env: Env,
+) {
+    let p = cx.p.palette;
     let n_cols = header
         .len()
         .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
     if n_cols == 0 {
         return;
     }
+    let id = cx.table_id;
+    cx.table_id += 1;
 
-    // Estimate horizontal overhead from Frame::group padding plus
-    // inter-column spacing, so cells share the remaining width evenly.
-    let total_width = ui.available_width();
-    let item_spacing = ui.style().spacing.item_spacing.x;
-    let frame_overhead = 24.0;
-    let inter_col = item_spacing * (n_cols.saturating_sub(1) as f32);
-    let usable = (total_width - frame_overhead - inter_col).max(120.0);
-    let col_width = (usable / n_cols as f32).max(60.0);
+    // Each column gets at least the width of its longest word (so words
+    // aren't broken mid-word), then the remaining space is shared in
+    // proportion to how much text the column holds.
+    let pad_x = 10.0;
+    let char_w = env.size * 0.94 * 0.58;
+    let mut weights = vec![1.0f32; n_cols];
+    let mut mins = vec![0.0f32; n_cols];
+    for row in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())) {
+        for (c, cell) in row.iter().enumerate() {
+            let text = plain_text(cell);
+            let len = text.chars().count() as f32;
+            let word = text
+                .split_whitespace()
+                .map(|w| w.chars().count())
+                .max()
+                .unwrap_or(0) as f32;
+            weights[c] = weights[c].max(len.min(60.0));
+            mins[c] = mins[c].max((word * char_w).min(160.0) + 2.0 * pad_x);
+        }
+    }
+    let avail = ui.available_width() - 2.0;
+    let widths = column_widths(&mins, &weights, avail);
+    let total_w: f32 = widths.iter().sum();
 
-    // Build the cells without using egui::Grid: Grid sets the ambient
-    // wrap_mode to Extend (horizontal layout), which makes Label override
-    // any per-job wrap.max_width with f32::INFINITY. Instead, render each
-    // row as a horizontal strip of fixed-width top-down sub-uis, where
-    // the inner vertical layout's default wrap_mode is Wrap.
-    let _ = table_id; // unused now that Grid is gone
-    let stripe_color = ui.visuals().faint_bg_color;
-
-    let render_cell = |ui: &mut egui::Ui, cell: LayoutJob, header: bool| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(col_width, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_min_width(col_width);
-                ui.set_max_width(col_width);
-                let mut label = egui::Label::new(cell).wrap();
-                if header {
-                    label = label.selectable(true);
-                }
-                ui.add(label);
-            },
-        );
+    let cell_align = |c: usize| match aligns.get(c) {
+        Some(Alignment::Center) => Align::Center,
+        Some(Alignment::Right) => Align::Max,
+        _ => Align::Min,
     };
 
-    let frame_response = egui::Frame::group(ui.style()).show(ui, |ui| {
-        // Header row
-        ui.horizontal_top(|ui| {
-            let n_header = header.len();
-            for cell in header {
-                render_cell(ui, cell, true);
-            }
-            for _ in n_header..n_cols {
-                render_cell(ui, LayoutJob::default(), true);
-            }
-        });
-        ui.add_space(2.0);
-        ui.separator();
+    egui::ScrollArea::horizontal()
+        .id_salt(("table_scroll", id))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(total_w);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-        // Data rows with manual zebra striping
-        for (idx, row) in rows.into_iter().enumerate() {
-            let row_frame = if idx % 2 == 1 {
-                egui::Frame::NONE.fill(stripe_color)
-            } else {
-                egui::Frame::NONE
-            };
-            row_frame.show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    let n_cells = row.len();
-                    for cell in row {
-                        render_cell(ui, cell, false);
+                    let mut draw_row = |ui: &mut Ui, cells: &[Inline], is_header: bool, fill| {
+                        let resp = egui::Frame::NONE.fill(fill).show(ui, |ui| {
+                            ui.set_width(total_w);
+                            ui.horizontal_top(|ui| {
+                                for c in 0..n_cols {
+                                    let w = widths[c];
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(w, 0.0),
+                                        Layout::top_down(cell_align(c)),
+                                        |ui| {
+                                            ui.set_width(w);
+                                            egui::Frame::NONE
+                                                .inner_margin(Margin::symmetric(pad_x as i8, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(w - 2.0 * pad_x);
+                                                    if let Some(cell) = cells.get(c) {
+                                                        let base = TextBase {
+                                                            size: env.size * 0.94,
+                                                            color: if is_header {
+                                                                p.heading
+                                                            } else {
+                                                                env.color
+                                                            },
+                                                            bold: is_header,
+                                                            line_height: 1.5,
+                                                        };
+                                                        render_inline(ui, cell, cx, base);
+                                                    }
+                                                });
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                        let r = resp.response.rect;
+                        ui.painter()
+                            .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, p.border));
+                    };
+
+                    if !header.is_empty() {
+                        draw_row(ui, header, true, p.surface);
                     }
-                    for _ in n_cells..n_cols {
-                        render_cell(ui, LayoutJob::default(), false);
+                    for (i, row) in rows.iter().enumerate() {
+                        let fill = if i % 2 == 1 {
+                            p.stripe
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        draw_row(ui, row, false, fill);
                     }
                 });
-            });
-        }
-    });
-
-    if scroll_to_match && has_current_match {
-        frame_response
-            .response
-            .scroll_to_me(Some(egui::Align::Center));
-    }
+        });
 }
 
-fn flush_job(ui: &mut egui::Ui, job: &mut LayoutJob, scroll_to_me: bool) {
-    if !job.text.is_empty() {
-        let mut j = std::mem::take(job);
-        j.wrap.max_width = ui.available_width();
-        let response = ui.label(j);
-        if scroll_to_me {
-            response.scroll_to_me(Some(egui::Align::Center));
-        }
+/// Distribute `avail` across columns: every column gets its minimum, the
+/// rest is shared by weight. If the minimums don't fit, the table is as
+/// wide as the minimums (and scrolls horizontally).
+fn column_widths(mins: &[f32], weights: &[f32], avail: f32) -> Vec<f32> {
+    let sum_min: f32 = mins.iter().sum();
+    if sum_min >= avail {
+        return mins.to_vec();
     }
+    let extra = avail - sum_min;
+    let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
+    mins.iter()
+        .zip(weights)
+        .map(|(m, w)| m + extra * w / sum_w)
+        .collect()
 }
 
-/// Appends text to a LayoutJob with search match highlighting.
-/// Returns `true` if this text segment contains the current (active) match.
-fn append_highlighted_text(
-    job: &mut LayoutJob,
-    text: &str,
-    source_range: Range<usize>,
-    content: &str,
-    search: &SearchState,
-    format_state: &FormatState,
-    ui: &egui::Ui,
-) -> bool {
-    if !search.has_matches() || text.is_empty() {
-        let tf = format_state.to_text_format(ui);
-        job.append(text, 0.0, tf);
-        return false;
+#[cfg(test)]
+mod tests {
+    use super::column_widths;
+
+    #[test]
+    fn table_fits_available_width() {
+        // A narrow "#" column next to two prose columns must not push the
+        // table past the available width.
+        let w = column_widths(&[30.0, 120.0, 120.0], &[1.0, 46.0, 60.0], 760.0);
+        let total: f32 = w.iter().sum();
+        assert!((total - 760.0).abs() < 0.01, "total {total}");
+        assert!(w[0] < 40.0);
     }
 
-    let src_start = source_range.start;
-    let src_end = source_range.end;
-
-    // Find where the parsed text starts within the source range.
-    // Handles inline code (backticks stripped), escapes, etc.
-    let source_slice = &content[src_start..src_end.min(content.len())];
-    let text_offset = source_slice.find(text).unwrap_or(0);
-    let adjusted_start = src_start + text_offset;
-    let adjusted_end = adjusted_start + text.len();
-
-    let mut pos = 0usize;
-    let mut contains_current = false;
-
-    for (idx, m) in search.matches.iter().enumerate() {
-        // Skip matches outside this text segment
-        if m.end <= adjusted_start || m.start >= adjusted_end {
-            continue;
-        }
-
-        let overlap_start = if m.start > adjusted_start {
-            m.start - adjusted_start
-        } else {
-            0
-        };
-        let overlap_end = if m.end < adjusted_end {
-            m.end - adjusted_start
-        } else {
-            text.len()
-        };
-        let overlap_start = overlap_start.min(text.len());
-        let overlap_end = overlap_end.min(text.len());
-
-        // Non-highlighted text before this match
-        if overlap_start > pos {
-            let tf = format_state.to_text_format(ui);
-            job.append(&text[pos..overlap_start], 0.0, tf);
-        }
-
-        // Highlighted match
-        if overlap_start < overlap_end {
-            let is_current = search.current_match == Some(idx);
-            if is_current {
-                contains_current = true;
-            }
-            let hl_fmt = format_state.to_text_format_highlighted(ui, is_current);
-            job.append(&text[overlap_start..overlap_end], 0.0, hl_fmt);
-        }
-
-        pos = overlap_end;
+    #[test]
+    fn table_wider_than_space_uses_minimums() {
+        let w = column_widths(&[300.0, 300.0, 300.0], &[1.0, 1.0, 1.0], 600.0);
+        assert_eq!(w, vec![300.0, 300.0, 300.0]);
     }
-
-    // Remaining non-highlighted text
-    if pos < text.len() {
-        let tf = format_state.to_text_format(ui);
-        job.append(&text[pos..], 0.0, tf);
-    }
-
-    contains_current
 }
