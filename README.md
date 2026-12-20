@@ -9,6 +9,10 @@
 </p>
 
 <p align="center">
+  <b>Linux</b> &middot; <b>Windows</b> &middot; <b>macOS</b>
+</p>
+
+<p align="center">
   <a href="#features">Features</a> &middot;
   <a href="#installation">Installation</a> &middot;
   <a href="#usage">Usage</a> &middot;
@@ -27,6 +31,7 @@ Try it on the bundled samples: `mdreader docs/sample.md` (general markdown) and
 
 ## Features
 
+- **Cross-Platform** — Native single-file binaries for Linux, Windows and macOS (Apple Silicon)
 - **Fast Rendering** — Immediate mode GUI with egui for smooth performance
 - **CLI Support** — Open files from command line: `mdreader file.md`
 - **File Picker** — GUI file dialog when no CLI argument provided
@@ -45,6 +50,46 @@ Try it on the bundled samples: `mdreader docs/sample.md` (general markdown) and
 
 ## Installation
 
+Prebuilt binaries for every release are on the [Releases](https://github.com/dcristob/mdreader/releases) page:
+
+| Platform | File |
+|----------|------|
+| Linux (x86_64) | `mdreader-linux-x86_64` |
+| Windows (x86_64) | `mdreader-windows-x86_64.exe` |
+| macOS (Apple Silicon) | `mdreader-macos-aarch64` |
+
+Each is a single self-contained executable; there is nothing else to install.
+Intel Macs can build from source (see below).
+
+### Windows
+
+Download `mdreader-windows-x86_64.exe` and run it, or open a file from a terminal:
+
+```powershell
+.\mdreader-windows-x86_64.exe README.md
+```
+
+The binary isn't code-signed, so the first launch may show a SmartScreen
+warning: choose **More info → Run anyway**. To open `.md` files by
+double-click, right-click a markdown file → **Open with** → **Choose another
+app** and select the executable.
+
+### macOS
+
+Download `mdreader-macos-aarch64`, then make it executable and clear the
+download quarantine (the binary isn't signed or notarized, so Gatekeeper
+blocks it otherwise):
+
+```bash
+chmod +x mdreader-macos-aarch64
+xattr -d com.apple.quarantine mdreader-macos-aarch64
+./mdreader-macos-aarch64 README.md
+```
+
+Move it somewhere on your `PATH` (for example `/usr/local/bin/mdreader`) to
+run it as `mdreader`. It is a plain executable, not an `.app` bundle, so it is
+launched from the terminal.
+
 ### Linux (one-liner)
 
 Install the latest release into `~/.local` with desktop entry, icon, and MIME associations — no clone required:
@@ -55,10 +100,6 @@ curl -fsSL https://raw.githubusercontent.com/dcristob/mdreader/main/install_linu
 
 Overrides: `MDREADER_VERSION=v0.2.4` to pin a release, `MDREADER_PREFIX=/usr/local` to change the install prefix.
 
-### From releases
-
-Download the latest binary for your platform from the [Releases](https://github.com/dcristob/mdreader/releases) page.
-
 ### Arch Linux
 
 ```bash
@@ -67,13 +108,17 @@ makepkg -si
 
 A `PKGBUILD` is included in the repository for building and installing natively on Arch.
 
-### From source
+### From source (any platform)
+
+With a [Rust toolchain](https://rustup.rs) installed:
 
 ```bash
 cargo build --release
 ```
 
-The binary will be at `./target/release/mdreader`.
+The binary will be at `./target/release/mdreader` (`mdreader.exe` on Windows).
+On Debian/Ubuntu, install the GTK headers first:
+`sudo apt-get install libgtk-3-dev libxdo-dev libatk1.0-dev libglib2.0-dev`.
 
 ### Linux desktop integration
 
@@ -101,13 +146,15 @@ mdreader
 
 ## Configuration
 
-Settings are stored in `~/.config/mdreader/config.json` (theme, outline visibility and recent files are saved automatically).
+Settings are stored in `~/.config/mdreader/config.json` on Linux and macOS (theme, outline visibility and recent files are saved automatically).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `preserve_line_breaks` | `true` | Show single line breaks inside a paragraph as line breaks, as written. Set to `false` for strict CommonMark, where they become spaces. |
 
 ## Keyboard Shortcuts
+
+On macOS, use `Cmd` in place of `Ctrl` and `Option` in place of `Alt`.
 
 | Shortcut | Action |
 |----------|--------|
